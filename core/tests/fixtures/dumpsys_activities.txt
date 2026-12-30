@@ -1,0 +1,12 @@
+Task{12345 type=standard A=1001:nqs.bdfh.kln U=0 visible=false taskId=42 bounds=[0,0][1280,720]
+  mBounds=Rect(0, 0 - 1280, 720)
+  topActivity=ComponentInfo{nqs.bdfh.kln/com.roblox.client.ActivityNativeMain}
+  bounds=[0,24][640,384]
+  mVisible=true
+  visible=false
+  bounds=[0,0][40,40]
+Task{67890 type=standard A=1002:quw.dfjk.ty0 U=0 taskId=43
+  bounds=[0,0][1280,720]
+  realActivity=quw.dfjk.ty0/com.roblox.client.ActivityNativeMain
+  mBounds=Rect(640, 24 - 1280, 384)
+  mVisible=true

@@ -1,0 +1,21 @@
+[package]
+name = "neorejoin-core"
+version = "0.1.0"
+edition = "2021"
+description = "Strict monitoring, error classification, and recovery engine for Neo.rejoin"
+
+[[bin]]
+name = "neorejoin-core"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+png = "0.17"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

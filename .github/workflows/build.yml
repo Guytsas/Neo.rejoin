@@ -1,31 +1,105 @@
 name: Build APK
-on: [push, workflow_dispatch]
+
+on:
+  push:
+    branches: [main, rust-core]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
-      - name: Giai nen va build
+
+      - name: Cai dat Rust va targets Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Rust clippy va test
+        working-directory: core
         run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Cross-compile neorejoin-core voi Android NDK
+        working-directory: core
+        run: |
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            NDK_HOME=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk"/* 2>/dev/null | sort -V | tail -n1)
+          fi
+          [ -n "$NDK_HOME" ] && [ -d "$NDK_HOME" ] || { echo "Khong tim thay Android NDK"; exit 1; }
+          echo "Using NDK: $NDK_HOME"
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API=26
+
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API}-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${API}-clang"
+
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi${API}-clang"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi${API}-clang"
+
+          export CC_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android${API}-clang"
+          export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android${API}-clang"
+
+          cargo build --release --target aarch64-linux-android
+          cargo build --release --target armv7-linux-androideabi
+          cargo build --release --target x86_64-linux-android
+
+      - name: Giai nen, chen Rust binaries va build APK
+        run: |
+          rm -rf src
           unzip -q "$(ls *.zip | head -n1)" -d src
           f=$(find src -name 'settings.gradle*' | head -n1)
           [ -n "$f" ] || { echo "Khong thay du an Android"; exit 1; }
-          cd "$(dirname "$f")"
+          APP_ROOT="$(dirname "$f")"
+
+          mkdir -p "$APP_ROOT/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$APP_ROOT/app/src/main/jniLibs/armeabi-v7a"
+          mkdir -p "$APP_ROOT/app/src/main/jniLibs/x86_64"
+
+          cp core/target/aarch64-linux-android/release/neorejoin-core "$APP_ROOT/app/src/main/jniLibs/arm64-v8a/libneorejoin_core.so"
+          cp core/target/armv7-linux-androideabi/release/neorejoin-core "$APP_ROOT/app/src/main/jniLibs/armeabi-v7a/libneorejoin_core.so"
+          cp core/target/x86_64-linux-android/release/neorejoin-core "$APP_ROOT/app/src/main/jniLibs/x86_64/libneorejoin_core.so"
+          chmod 755 "$APP_ROOT"/app/src/main/jniLibs/*/libneorejoin_core.so
+
+          cd "$APP_ROOT"
           if [ -f gradlew ]; then
             sed -i 's/\r$//' gradlew
             sh gradlew assembleDebug
           else
             gradle assembleDebug
           fi
-      - name: Tao phat hanh
+          cp "$(find . -name '*.apk' | head -n1)" "$GITHUB_WORKSPACE/Neo-rejoin.apk"
+
+      - name: Tai len artifact APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Neo-rejoin-apk
+          path: Neo-rejoin.apk
+
+      - name: Tao phat hanh (chi tren main hoac workflow_dispatch)
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp "$(find src -name '*.apk' | head -n1)" Neo-rejoin.apk
-          gh release create "v$GITHUB_RUN_NUMBER" Neo-rejoin.apk --title "Neo rejoin v$GITHUB_RUN_NUMBER" --notes "Ban build tu dong"
+          gh release create "v$GITHUB_RUN_NUMBER" Neo-rejoin.apk --title "Neo rejoin v$GITHUB_RUN_NUMBER" --notes "Ban build tu dong (Hybrid Rust Core)"

@@ -1,0 +1,3 @@
+12-30 20:38:29.100 11631 11650 I Roblox  : Joining game '1234567890' place 8304191830 at 10.0.0.1
+12-30 20:38:30.200 11631 11650 I Roblox  : game_join_loadtime 1.24
+12-30 20:38:31.500 11631 11650 E Roblox  : Lost connection due to an unknown error. Please reconnect. (Error Code: 256)
