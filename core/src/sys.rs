@@ -2,10 +2,12 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_CMD_TIMEOUT_MS: u64 = 12_000;
+const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn now_unix_sec() -> u64 {
     SystemTime::now()
@@ -136,58 +138,103 @@ pub fn read_proc_stat_ticks(pid: &str) -> Option<i64> {
     parse_proc_stat_ticks(&s)
 }
 
-/// Runs a shell command with a strict wall-clock timeout so hung Android IPC
-/// commands (`dumpsys`, `logcat`, `screencap`) can never freeze the daemon loop.
-pub fn run_shell_timeout(cmd: &str, timeout_ms: u64) -> String {
-    let Ok(mut child) = Command::new("sh")
+/// Runs a shell command with a strict wall-clock timeout and concurrent stdout
+/// draining so large outputs (>64KB pipe buffer, e.g. `logcat`/`dumpsys`) never
+/// deadlock and time out into empty output.
+///
+/// Returns `None` if the process failed to spawn or hit the timeout.
+pub fn run_shell_timeout_checked(cmd: &str, timeout_ms: u64) -> Option<String> {
+    let mut child = Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return String::new();
-    };
+        .ok()?;
 
-    let mut stdout = child.stdout.take();
+    let stdout = child.stdout.take();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut out) = stdout {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = out.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_CMD_OUTPUT_BYTES {
+                    let take = n.min(MAX_CMD_OUTPUT_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            let _ = tx.send(buf);
+        });
+    } else {
+        let _ = tx.send(Vec::new());
+    }
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
 
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let mut buf = Vec::new();
-                if let Some(ref mut out) = stdout {
-                    let _ = out.read_to_end(&mut buf);
-                }
-                return String::from_utf8_lossy(&buf).trim().to_string();
+                let buf = rx
+                    .recv_timeout(Duration::from_millis(500))
+                    .unwrap_or_default();
+                return Some(String::from_utf8_lossy(&buf).trim().to_string());
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return String::new();
+                    return None;
                 }
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return String::new();
+                return None;
             }
         }
     }
 }
 
-pub fn pidof(pkg: &str) -> Option<String> {
+/// Runs a shell command with a strict wall-clock timeout, returning an empty string
+/// if the command failed to spawn or timed out.
+pub fn run_shell_timeout(cmd: &str, timeout_ms: u64) -> String {
+    run_shell_timeout_checked(cmd, timeout_ms).unwrap_or_default()
+}
+
+/// Outcome of checking whether a package currently has a live PID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PidCheck {
+    Alive(String),
+    Absent,
+    Unknown,
+}
+
+/// Checks `pidof <pkg>` while distinguishing command failure/timeout (`PidCheck::Unknown`)
+/// from a genuinely absent process (`PidCheck::Absent`).
+pub fn pidof_checked(pkg: &str) -> PidCheck {
     if !is_valid_pkg(pkg) {
-        return None;
+        return PidCheck::Absent;
     }
-    let out = run_shell_timeout(&format!("pidof {pkg} 2>/dev/null"), 4_000);
-    out.split_whitespace()
-        .next()
-        .filter(|p| is_digits(p))
-        .map(ToString::to_string)
+    let Some(out) = run_shell_timeout_checked(&format!("pidof {pkg} 2>/dev/null"), 4_000) else {
+        return PidCheck::Unknown;
+    };
+    match out.split_whitespace().next().filter(|p| is_digits(p)) {
+        Some(pid) => PidCheck::Alive(pid.to_string()),
+        None => PidCheck::Absent,
+    }
+}
+
+pub fn pidof(pkg: &str) -> Option<String> {
+    match pidof_checked(pkg) {
+        PidCheck::Alive(pid) => Some(pid),
+        PidCheck::Absent | PidCheck::Unknown => None,
+    }
 }
 
 pub fn read_logcat_lines(pid: &str) -> Vec<String> {

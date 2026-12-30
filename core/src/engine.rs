@@ -82,6 +82,7 @@ pub struct SystemSnapshot {
     pub focused: String,
     pub anr_text: String,
     pub pids: HashMap<String, String>,
+    pub pids_valid: bool,
     pub cpu_ticks: HashMap<String, i64>,
     pub tasks: HashMap<String, TaskInfo>,
     pub free_ram_pct: u32,
@@ -343,73 +344,93 @@ where
             ..SystemSnapshot::default()
         };
 
-        let mut cmd = String::from(
-            "echo __CPU__; head -n 1 /proc/stat 2>/dev/null; \
-             echo __WIN__; dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp|Application Not Responding: '; \
-             echo __PIDS__",
+        // 1. Fast CPU + PID snapshot (never shares timeout with slow dumpsys calls)
+        let mut fast_cmd = String::from(
+            "echo __CPU__; head -n 1 /proc/stat 2>/dev/null; echo __PIDS__",
         );
         for p in pkgs {
             if sys::is_valid_pkg(p) {
-                cmd.push_str(&format!("; echo \"P:{p}:$(pidof {p} 2>/dev/null)\""));
+                fast_cmd.push_str(&format!("; echo \"P:{p}:$(pidof {p} 2>/dev/null)\""));
             }
         }
-        if include_tasks {
-            cmd.push_str("; echo __STK__; am stack list 2>/dev/null");
-            cmd.push_str("; echo __DMP__; dumpsys activity activities 2>/dev/null | grep -E 'Task\\{|bounds=|mBounds=|topActivity=|realActivity=|mVisible=|visible='");
-        }
-
-        let out = sys::run_shell_timeout(&cmd, sys::DEFAULT_CMD_TIMEOUT_MS);
-        if out.is_empty() {
-            return snap;
-        }
-
-        let mut section = "";
-        let mut win_buf = String::new();
-        let mut stk_buf = String::new();
-        let mut dmp_buf = String::new();
-
-        for line in out.lines() {
-            match line {
-                "__CPU__" | "__WIN__" | "__PIDS__" | "__STK__" | "__DMP__" => {
-                    section = line;
-                    continue;
+        if let Some(out) = sys::run_shell_timeout_checked(&fast_cmd, 5_000) {
+            let mut section = "";
+            let mut saw_pids_marker = false;
+            for line in out.lines() {
+                match line {
+                    "__CPU__" | "__PIDS__" => {
+                        section = line;
+                        if line == "__PIDS__" {
+                            saw_pids_marker = true;
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            match section {
-                "__CPU__" => self.update_cpu(line),
-                "__WIN__" => {
-                    win_buf.push_str(line);
-                    win_buf.push('\n');
-                }
-                "__PIDS__" => {
-                    if let Some(rest) = line.strip_prefix("P:") {
-                        if let Some((pkg, raw_pid)) = rest.split_once(':') {
-                            if let Some(first_pid) = raw_pid.split_whitespace().next() {
-                                if sys::is_digits(first_pid) {
-                                    snap.pids.insert(pkg.to_string(), first_pid.to_string());
+                match section {
+                    "__CPU__" => self.update_cpu(line),
+                    "__PIDS__" => {
+                        if let Some(rest) = line.strip_prefix("P:") {
+                            if let Some((pkg, raw_pid)) = rest.split_once(':') {
+                                if let Some(first_pid) = raw_pid.split_whitespace().next() {
+                                    if sys::is_digits(first_pid) {
+                                        snap.pids.insert(pkg.to_string(), first_pid.to_string());
+                                    }
                                 }
                             }
                         }
                     }
+                    _ => {}
                 }
-                "__STK__" => {
-                    stk_buf.push_str(line);
-                    stk_buf.push('\n');
-                }
-                "__DMP__" => {
-                    dmp_buf.push_str(line);
-                    dmp_buf.push('\n');
-                }
-                _ => {}
             }
+            snap.pids_valid = saw_pids_marker;
         }
 
-        snap.focused = parse_focused(&win_buf);
-        snap.anr_text = win_buf;
-
+        // 2. Window focus, ANR, and optional task bounds (isolated timeout)
+        let mut wm_cmd = String::from(
+            "echo __WIN__; dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp|Application Not Responding: '",
+        );
         if include_tasks {
-            snap.tasks = parse_all_tasks(pkgs, &stk_buf, &dmp_buf);
+            wm_cmd.push_str("; echo __STK__; am stack list 2>/dev/null");
+            wm_cmd.push_str("; echo __DMP__; dumpsys activity activities 2>/dev/null | grep -E 'Task\\{|bounds=|mBounds=|topActivity=|realActivity=|mVisible=|visible='");
+        }
+        if let Some(wm_out) = sys::run_shell_timeout_checked(&wm_cmd, sys::DEFAULT_CMD_TIMEOUT_MS) {
+            let mut section = "";
+            let mut win_buf = String::new();
+            let mut stk_buf = String::new();
+            let mut dmp_buf = String::new();
+
+            for line in wm_out.lines() {
+                match line {
+                    "__WIN__" | "__STK__" | "__DMP__" => {
+                        section = line;
+                        continue;
+                    }
+                    _ => {}
+                }
+                match section {
+                    "__WIN__" => {
+                        win_buf.push_str(line);
+                        win_buf.push('\n');
+                    }
+                    "__STK__" => {
+                        stk_buf.push_str(line);
+                        stk_buf.push('\n');
+                    }
+                    "__DMP__" => {
+                        dmp_buf.push_str(line);
+                        dmp_buf.push('\n');
+                    }
+                    _ => {}
+                }
+            }
+
+            snap.focused = parse_focused(&win_buf);
+            snap.anr_text = win_buf;
+
+            if include_tasks {
+                snap.tasks = parse_all_tasks(pkgs, &stk_buf, &dmp_buf);
+            }
         }
 
         for (pkg, pid) in &snap.pids {
@@ -520,7 +541,11 @@ where
             Some(res.matched)
         };
 
-        let result = if snap.focused == pkg || !is_covered(&pkg, ti, &snap.tasks) {
+        let screen_area = (cfg.screen_w.max(1) as i64) * (cfg.screen_h.max(1) as i64);
+        let ti_is_partial = ti.area() * 10 < screen_area * 9;
+        let can_scan_directly = snap.focused == pkg
+            || ((cfg.grid || ti_is_partial) && !is_covered(&pkg, ti, &snap.tasks));
+        let result = if can_scan_directly {
             scan_now(ti)
         } else if cfg.flip_sec > 0
             && !snap.focused.is_empty()
@@ -569,11 +594,32 @@ where
         }
 
         let pkg = self.sessions[idx].pkg.clone();
+        if !snap.pids_valid {
+            return;
+        }
         let Some(pid) = snap.pids.get(&pkg).cloned() else {
+            match sys::pidof_checked(&pkg) {
+                sys::PidCheck::Alive(live_pid) => {
+                    self.sessions[idx].pid_miss_count = 0;
+                    self.sessions[idx].pid = live_pid;
+                    return;
+                }
+                sys::PidCheck::Unknown => {
+                    return;
+                }
+                sys::PidCheck::Absent => {
+                    self.sessions[idx].pid_miss_count =
+                        self.sessions[idx].pid_miss_count.saturating_add(1);
+                    if self.sessions[idx].pid_miss_count < 2 {
+                        return;
+                    }
+                }
+            }
             let crash = Classification::from_static(&CRASH_DEFAULT);
-            self.handle_failure(idx, &crash, "proc", "PID disappeared", now_ms);
+            self.handle_failure(idx, &crash, "proc", "PID disappeared (confirmed)", now_ms);
             return;
         };
+        self.sessions[idx].pid_miss_count = 0;
         self.sessions[idx].pid = pid.clone();
 
         // 1. Visual disconnect popup check
@@ -638,11 +684,14 @@ where
                     self.sessions[idx].lost_at_ms = now_ms;
                     self.sessions[idx].lost_code = c.code;
                     let phase = self.sessions[idx].phase;
-                    self.emit_clone_log(
-                        &pkg,
-                        phase,
-                        format!("Phát hiện {} [{}]", c.display_tag(), c.enum_name),
-                    );
+                    let src = short_source(&m.source);
+                    let snip = short_snippet(&m.raw, 120);
+                    let msg = if snip.is_empty() {
+                        format!("Phát hiện {} [{}] ({src})", c.display_tag(), c.enum_name)
+                    } else {
+                        format!("Phát hiện {} [{}] ({src}): {snip}", c.display_tag(), c.enum_name)
+                    };
+                    self.emit_clone_log(&pkg, phase, msg);
                 }
                 if now_ms.saturating_sub(self.sessions[idx].lost_at_ms) >= grace_ms {
                     self.handle_failure(idx, &c, &m.source, &m.raw, now_ms);
@@ -965,6 +1014,30 @@ where
             }
         }
     }
+}
+
+fn short_source(source: &str) -> &str {
+    source.rsplit('/').next().unwrap_or(source)
+}
+
+fn short_snippet(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.replace(['\r', '\n'], " ");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut chars = trimmed.chars();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(ch) => out.push(ch),
+            None => return out,
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 pub fn discover_pkg_logs(pkg: &str, limit: usize) -> log_reader::DiscoveredLogs {

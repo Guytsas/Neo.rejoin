@@ -51,6 +51,7 @@ pub struct CloneSession {
     pub last_launch_attempt_at_ms: u64,
     pub epoch_sec: u64,
     pub pid: String,
+    pub pid_miss_count: u32,
 
     pub cpu_ticks: i64,
     pub still_count: u32,
@@ -87,6 +88,7 @@ impl CloneSession {
             last_launch_attempt_at_ms: 0,
             epoch_sec: 0,
             pid: String::new(),
+            pid_miss_count: 0,
             cpu_ticks: -1,
             still_count: 0,
             anr_count: 0,
@@ -107,6 +109,7 @@ impl CloneSession {
         self.joined_at_ms = 0;
         self.last_launch_attempt_at_ms = now_ms;
         self.epoch_sec = epoch_sec;
+        self.pid_miss_count = 0;
         self.cpu_ticks = -1;
         self.still_count = 0;
         self.anr_count = 0;
@@ -132,6 +135,7 @@ impl CloneSession {
         self.phase = ClonePhase::Running;
         self.joined_at_ms = now_ms;
         self.consecutive_fails = 0;
+        self.pid_miss_count = 0;
         self.last_error_kind = ErrorKind::None;
         self.last_error_code = 0;
         self.last_error_label.clear();
@@ -144,6 +148,7 @@ impl CloneSession {
         self.paused_until_ms = 0;
         self.next_retry_at_ms = now_ms;
         self.consecutive_fails = 0;
+        self.pid_miss_count = 0;
         self.fail_times_ms.clear();
         self.lost_at_ms = 0;
         self.lost_code = 0;
@@ -158,6 +163,7 @@ impl CloneSession {
         self.last_error_label = c.label_vi.clone();
         self.total_fails = self.total_fails.saturating_add(1);
         self.consecutive_fails = self.consecutive_fails.saturating_add(1);
+        self.pid_miss_count = 0;
         self.lost_at_ms = 0;
         self.lost_code = 0;
         self.popup_at_ms = 0;

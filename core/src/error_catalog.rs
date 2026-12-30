@@ -354,6 +354,7 @@ struct Patterns {
     qualified_generic_pat: Option<Regex>,
     enum_name_pat: Option<Regex>,
     http_context_pat: Option<Regex>,
+    benign_error_code_pat: Option<Regex>,
 }
 
 fn patterns() -> &'static Patterns {
@@ -382,6 +383,10 @@ fn patterns() -> &'static Patterns {
         ))
         .ok(),
         http_context_pat: Regex::new(r"(?i)\bhttp\b").ok(),
+        benign_error_code_pat: Regex::new(
+            r#"(?i)(?:no\s+error[\s_]*code|error[\s_]*code["']?\s*[:=]\s*(?:""|''|["']?(?:null|none|ok|empty|false|n/?a|undefined|0)["']?(?:\s*[,}\]]|$)|-\d+\b))"#,
+        )
+        .ok(),
     })
 }
 
@@ -534,7 +539,7 @@ pub fn classify_log_line(line: &str) -> Classification {
     }
 
     // 3. Numeric code matching
-    let mut ignored_http_code = false;
+    let mut ignored_code = false;
     let has_http = pats
         .http_context_pat
         .as_ref()
@@ -543,14 +548,24 @@ pub fn classify_log_line(line: &str) -> Classification {
     if let Some(ref re) = pats.code_pat {
         for caps in re.captures_iter(line) {
             let Some(m) = caps.get(1) else { continue };
+            // Do not misparse negative values (e.g. "error_code": -1) as positive ConnectionError codes.
+            if m.start() > 0 && line.as_bytes().get(m.start() - 1) == Some(&b'-') {
+                ignored_code = true;
+                continue;
+            }
             let Ok(code) = m.as_str().parse::<i32>() else {
                 continue;
             };
+            // Explicit zero means OK/no error; keep scanning in case a real error code appears later on the same line.
+            if code == 0 {
+                ignored_code = true;
+                continue;
+            }
             if code == 200
                 && !lower.contains("disconnect")
                 && !lower.contains("connectionerror")
             {
-                ignored_http_code = true;
+                ignored_code = true;
                 continue;
             }
             if has_http
@@ -559,7 +574,7 @@ pub fn classify_log_line(line: &str) -> Classification {
                 && !lower.contains("placelaunch")
                 && !lower.contains("connectionerror")
             {
-                ignored_http_code = true;
+                ignored_code = true;
                 continue;
             }
             let by_num = by_code(code);
@@ -602,7 +617,14 @@ pub fn classify_log_line(line: &str) -> Classification {
     {
         return Classification::from_static(&NETWORK_GENERIC);
     }
-    if !ignored_http_code && (lower.contains("error code") || lower.contains("error_code")) {
+    let is_benign_error_code = pats
+        .benign_error_code_pat
+        .as_ref()
+        .is_some_and(|re| re.is_match(line));
+    if !ignored_code
+        && !is_benign_error_code
+        && (lower.contains("error code") || lower.contains("error_code"))
+    {
         return Classification::from_static(&UNKNOWN_ERROR_CODE);
     }
     Classification::from_static(&OK_IGNORE)

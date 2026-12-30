@@ -358,3 +358,73 @@ fn sys_parsers_handle_proc_and_quoting() {
     assert!(!sys::is_valid_pkg("singleword"));
     assert_eq!(sys::sh_quote("a'b"), "'a'\"'\"'b'");
 }
+
+#[test]
+fn shell_timeout_drains_large_stdout_without_deadlocking() {
+    // Generate >200KB of stdout (well above the 64KB Linux/Android pipe buffer).
+    // Before the fix, run_shell_timeout deadlocked waiting for exit before reading stdout
+    // and returned "" after hitting the timeout.
+    let out = sys::run_shell_timeout_checked(
+        "i=0; while [ $i -lt 3000 ]; do echo '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'; i=$((i+1)); done",
+        3_000,
+    )
+    .expect("large stdout command must finish without deadlocking or timing out");
+    assert!(out.len() > 200_000, "expected >200KB output, got {}", out.len());
+    assert_eq!(out.lines().count(), 3000);
+
+    // Timeout path must return None (distinct from successful empty output Some("")).
+    assert_eq!(sys::run_shell_timeout_checked("sleep 5", 500), None);
+    assert_eq!(sys::run_shell_timeout_checked("true", 1_000), Some(String::new()));
+}
+
+#[test]
+fn classifier_ignores_negative_zero_and_benign_error_code_fields() {
+    // Negative and explicit zero/empty/null/none error_code telemetry fields must be ignored.
+    for benign in [
+        r#"{"error_code": -1, "status": "ok"}"#,
+        r#"{"error_code": 0, "status": "ok"}"#,
+        r#"{"error_code": null}"#,
+        r#"{"error_code": ""}"#,
+        r#"{"error_code": "none"}"#,
+        "error_code=0",
+        "error_code=false",
+        "no error code returned",
+        "Error code: 0",
+        "ErrorCode: -1",
+    ] {
+        let cls = classify_log_line(benign);
+        assert_eq!(
+            cls.action,
+            ErrorAction::Ignore,
+            "benign line `{benign}` should be ignored, got {cls:?}"
+        );
+    }
+
+    // Zero earlier on the line must NOT hide a real disconnect code later on the line.
+    assert_eq!(
+        classify_log_line(r#"{"error_code": 0, "disconnect_reason": 277}"#).code,
+        277
+    );
+
+    // Genuine unknown error_code lines still classify as -9.
+    assert_eq!(
+        classify_log_line("Unhandled error_code while loading").code,
+        -9
+    );
+}
+
+#[test]
+fn task_parser_merges_missing_bounds_from_dumpsys() {
+    let pkgs = vec!["nqs.bdfh.kln".to_string()];
+    // am stack list provides taskId without bounds
+    let stack_out = "taskId=99: nqs.bdfh.kln/com.roblox.client.ActivityNativeMain userId=0 visible=true\n";
+    let dump_out = "Task{abc #99 type=standard A=nqs.bdfh.kln}\n  bounds=[0,24][640,384]\n  mVisible=true\n";
+    let tasks = parse_all_tasks(&pkgs, stack_out, dump_out);
+    let ti = tasks.get("nqs.bdfh.kln").expect("task parsed");
+    assert_eq!(ti.task_id, "99");
+    assert!(ti.has_bounds);
+    assert_eq!((ti.left, ti.top, ti.right, ti.bottom), (0, 24, 640, 384));
+    assert!(ti.visible);
+}
+
+

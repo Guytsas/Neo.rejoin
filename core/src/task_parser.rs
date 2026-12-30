@@ -174,7 +174,13 @@ fn matches_pkg_in_line(line: &str, pkg: &str) -> bool {
     let slash = format!("{pkg}/");
     let colon_space = format!(":{pkg} ");
     let colon_brace = format!(":{pkg}}}");
-    line.contains(&slash) || line.contains(&colon_space) || line.contains(&colon_brace)
+    let eq_space = format!("={pkg} ");
+    let eq_brace = format!("={pkg}}}");
+    line.contains(&slash)
+        || line.contains(&colon_space)
+        || line.contains(&colon_brace)
+        || line.contains(&eq_space)
+        || line.contains(&eq_brace)
 }
 
 /// Parses `am stack list` and `dumpsys activity activities` into per-package `TaskInfo`.
@@ -207,9 +213,27 @@ pub fn parse_all_tasks(
         }
     }
 
-    if out.len() >= pkgs.len() || dump_out.is_empty() {
+    let all_have_bounds = pkgs.iter().all(|p| out.get(p).is_some_and(|t| t.has_bounds));
+    if all_have_bounds || dump_out.is_empty() {
         return out;
     }
+
+    let merge_entry = |out: &mut HashMap<String, TaskInfo>, pkg: String, ti: TaskInfo| {
+        if let Some(existing) = out.get_mut(&pkg) {
+            if existing.task_id.is_empty() && !ti.task_id.is_empty() {
+                existing.task_id = ti.task_id;
+            }
+            if !existing.has_bounds && ti.has_bounds {
+                existing.apply_bounds_if_better(ti.left, ti.top, ti.right, ti.bottom);
+            }
+            if ti.saw_true_visible {
+                existing.saw_true_visible = true;
+                existing.visible = true;
+            }
+        } else {
+            out.insert(pkg, ti);
+        }
+    };
 
     let mut current: Option<TaskInfo> = None;
     let mut matched_pkg: Option<String> = None;
@@ -217,7 +241,7 @@ pub fn parse_all_tasks(
     for line in dump_out.lines() {
         if line.contains("Task{") {
             if let (Some(ti), Some(pkg)) = (current.take(), matched_pkg.take()) {
-                out.entry(pkg).or_insert(ti);
+                merge_entry(&mut out, pkg, ti);
             }
             let mut ti = TaskInfo {
                 raw_block: line.trim().to_string(),
@@ -265,7 +289,7 @@ pub fn parse_all_tasks(
     }
 
     if let (Some(ti), Some(pkg)) = (current, matched_pkg) {
-        out.entry(pkg).or_insert(ti);
+        merge_entry(&mut out, pkg, ti);
     }
 
     out
