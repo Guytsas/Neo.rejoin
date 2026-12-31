@@ -163,13 +163,86 @@ pub struct LogMatch {
     pub is_joined: bool,
 }
 
+/// Known Android subsystem logcat tags (audio/media/graphics/input) that never emit
+/// Roblox ConnectionError codes and can otherwise trigger false-positive phrase matches.
+const IGNORED_LOGCAT_TAG_PREFIXES: &[&str] = &[
+    "audiostreamrecord",
+    "audiostreamtrack",
+    "audiotrack",
+    "audiorecord",
+    "audioflinger",
+    "aaudio",
+    "audiomanager",
+    "audiosystem",
+    "mediacodec",
+    "ccodec",
+    "soundpool",
+    "opensles",
+    "egl_emulation",
+    "openglrenderer",
+    "adreno",
+    "gralloc",
+    "bufferqueue",
+    "surfacecontrol",
+    "choreographer",
+    "viewrootimpl",
+    "inputtransport",
+    "inputmethod",
+    "insetscontroller",
+    "imetracker",
+    "windowonbackdispatcher",
+    "chromium",
+    "cr_",
+];
+
+pub fn is_non_game_logcat_line(line: &str) -> bool {
+    // Standard Android threadtime format:
+    // "MM-DD HH:MM:SS.mmm  PID  TID L TAG: message"
+    let mut parts = line.split_whitespace();
+    let Some(date) = parts.next() else {
+        return false;
+    };
+    let Some(time) = parts.next() else {
+        return false;
+    };
+    if date.len() != 5 || !date.contains('-') || !time.contains(':') {
+        return false;
+    }
+    let Some(_pid) = parts.next() else {
+        return false;
+    };
+    let Some(_tid) = parts.next() else {
+        return false;
+    };
+    let Some(level) = parts.next() else {
+        return false;
+    };
+    if level.len() != 1 || !matches!(level, "V" | "D" | "I" | "W" | "E" | "F") {
+        return false;
+    }
+    let Some(raw_tag) = parts.next() else {
+        return false;
+    };
+    let tag = raw_tag.trim_end_matches(':').to_ascii_lowercase();
+    if tag.is_empty() {
+        return false;
+    }
+    IGNORED_LOGCAT_TAG_PREFIXES
+        .iter()
+        .any(|prefix| tag == *prefix || tag.starts_with(prefix))
+}
+
 /// Scans candidate log lines from newest to oldest, returning:
 /// - The newest actionable error (`action != Ignore`) immediately if present.
 /// - Otherwise the newest join-progress line (`game_join_loadtime` / `Replicator created`).
 pub fn scan_lines_for_best_match(source: &str, lines: &[String]) -> Option<LogMatch> {
+    let is_logcat = source == "logcat";
     let mut best_join: Option<LogMatch> = None;
     for line in lines.iter().rev() {
         if is_ignored_grep_line(line) {
+            continue;
+        }
+        if is_logcat && is_non_game_logcat_line(line) {
             continue;
         }
         let c = classify_log_line(line);

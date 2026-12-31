@@ -603,7 +603,13 @@ pub fn classify_log_line(line: &str) -> Classification {
     if lower.contains("server shutdown") || lower.contains("game ended") {
         return by_code(288);
     }
-    if lower.contains("same account") || lower.contains("different device") {
+    let is_duplicate_account = lower.contains("same account launched")
+        || lower.contains("launched from a different device")
+        || lower.contains("logged in from another device")
+        || lower.contains("logged in on another device")
+        || lower.contains("already logged in on another")
+        || (lower.contains("same account") && lower.contains("different device"));
+    if is_duplicate_account {
         return by_code(264);
     }
     if lower.contains("game is full") || lower.contains("server is full") {
@@ -617,12 +623,18 @@ pub fn classify_log_line(line: &str) -> Classification {
     {
         return Classification::from_static(&NETWORK_GENERIC);
     }
+    let is_non_connection_warning = lower.contains("[flog::creatorwarning]")
+        || lower.contains("[flog::luau")
+        || lower.contains("[flog::audio")
+        || lower.contains("audiostreamrecord")
+        || lower.contains("audiostreamtrack");
     let is_benign_error_code = pats
         .benign_error_code_pat
         .as_ref()
         .is_some_and(|re| re.is_match(line));
     if !ignored_code
         && !is_benign_error_code
+        && !is_non_connection_warning
         && (lower.contains("error code") || lower.contains("error_code"))
     {
         return Classification::from_static(&UNKNOWN_ERROR_CODE);
@@ -650,7 +662,8 @@ pub const LOG_GREP_REGEX: &str = concat!(
     "Lost connection|Connection lost|DisconnectionNotification|Disconnection Notification|",
     "disconnect[a-z0-9_]*|error[ _]*code|connection[ _]*error|reason[^0-9]{0,6}[0-9]+|",
     "please reconnect|server ?shutdown|game ended|game is full|server is full|",
-    "same account|different device|Joining game|game_join_loadtime|Replicator created|",
+    "same account launched|launched from a? ?different device|logged in (from|on) another device|",
+    "already logged in on another|Joining game|game_join_loadtime|Replicator created|",
     "ConnectErrors|AlreadyConnected|NoFreeIncomingConnections|ConnectionBanned|",
     "InvalidPassword|IncompatibleProtocolVersion|IPRecentlyConnected|",
     "OurSystemRequiresSecurity|SecurityKeyMismatch|Placelaunch[A-Za-z0-9]+|",

@@ -259,7 +259,7 @@ pub fn am_start_place(pkg: &str, place_id: &str, grid: bool) -> String {
     let uri = sh_quote(&format!("roblox://placeId={place_id}"));
     let mode = if grid { "--windowingMode 5 " } else { "" };
     run_shell_timeout(
-        &format!("am start {mode}-a android.intent.action.VIEW -d {uri} -p {pkg} 2>&1"),
+        &format!("am start {mode}-a android.intent.action.VIEW -f 0x14000000 -d {uri} -p {pkg} 2>&1"),
         10_000,
     )
 }

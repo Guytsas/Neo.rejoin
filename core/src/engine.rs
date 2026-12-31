@@ -237,10 +237,11 @@ where
             ));
             return;
         }
+        let mut seen_pkgs = HashSet::new();
         let valid_pkgs: Vec<String> = cfg
             .pkgs
             .iter()
-            .filter(|p| sys::is_valid_pkg(p))
+            .filter(|p| sys::is_valid_pkg(p) && seen_pkgs.insert((*p).clone()))
             .cloned()
             .collect();
         if valid_pkgs.is_empty() {
@@ -610,7 +611,7 @@ where
                 sys::PidCheck::Absent => {
                     self.sessions[idx].pid_miss_count =
                         self.sessions[idx].pid_miss_count.saturating_add(1);
-                    if self.sessions[idx].pid_miss_count < 2 {
+                    if self.sessions[idx].pid_miss_count < 3 {
                         return;
                     }
                 }
@@ -773,7 +774,8 @@ where
         }
 
         let top = snap.focused.clone();
-        let playing = if !top.is_empty() && top != pkg {
+        let is_self_or_clone = top == "vn.neorejoin" || cfg.pkgs.iter().any(|p| p == &top);
+        let playing = if !cfg.grid && !top.is_empty() && !is_self_or_clone {
             snap.tasks.get(&top).is_some_and(|ti| {
                 if !ti.has_bounds {
                     return false;
@@ -793,6 +795,12 @@ where
         };
         self.sessions[idx].mark_opening(now_ms, epoch);
         self.emit_status(&self.sessions[idx].clone(), snap.free_ram_pct);
+
+        // Guard against spawning a second conflicting Roblox tab/activity on an already-live clone.
+        if matches!(sys::pidof_checked(&pkg), sys::PidCheck::Alive(_)) {
+            sys::am_force_stop(&pkg);
+            thread::sleep(Duration::from_millis(500));
+        }
 
         let out = sys::am_start_place(&pkg, &cfg.place_id, cfg.grid);
         if out.contains("Error:") || out.contains("Exception") || out.contains("does not exist") {

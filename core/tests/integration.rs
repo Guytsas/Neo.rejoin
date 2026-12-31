@@ -427,4 +427,55 @@ fn task_parser_merges_missing_bounds_from_dumpsys() {
     assert!(ti.visible);
 }
 
+#[test]
+fn classifier_and_logcat_ignore_audio_and_creator_warning_false_positives() {
+    let audio_line = "12-31 08:01:14.931 57310 57489 D AudioStreamRecord: open() used a different device format but no FAST path, reopen";
+    assert_eq!(
+        classify_log_line(audio_line).action,
+        ErrorAction::Ignore,
+        "AudioStreamRecord line must NOT trigger DisconnectDuplicatePlayer (264)"
+    );
+    assert!(neorejoin_core::log_reader::is_non_game_logcat_line(audio_line));
+
+    let audio_with_error_code =
+        "12-31 08:01:14.931 57310 57489 D AudioStreamRecord: unexpected error_code during reopen";
+    assert_eq!(
+        classify_log_line(audio_with_error_code).action,
+        ErrorAction::Ignore
+    );
+
+    let creator_warning = "2026-12-30T23:58:30.060Z,7.060337,a7fa6d50,6,Warning [FLog::CreatorWarning] Warning: [Roblox][CorePackages.LuauForgeChunk] unhandled error_code label";
+    assert_eq!(
+        classify_log_line(creator_warning).action,
+        ErrorAction::Ignore,
+        "FLog::CreatorWarning must NOT trigger UnknownErrorCode (-9)"
+    );
+
+    // Genuine duplicate-account messages must still classify as 264.
+    for dup in [
+        "Same account launched from different device",
+        "This experience was launched from a different device. Reconnect if you prefer to use this device.",
+        "You have been logged in from another device",
+        "Already logged in on another device",
+    ] {
+        assert_eq!(
+            classify_log_line(dup).code,
+            264,
+            "duplicate-account phrase `{dup}` must still classify as 264"
+        );
+    }
+
+    // Newer harmless AudioStreamRecord lines must not hide a real Roblox Error Code 256.
+    let mixed_logcat = vec![
+        "12-30 20:38:31.500 11631 11650 E Roblox  : Lost connection due to an unknown error. Please reconnect. (Error Code: 256)".to_string(),
+        audio_line.to_string(),
+    ];
+    let best = scan_lines_for_best_match("logcat", &mixed_logcat)
+        .expect("real Roblox 256 must still be detected");
+    assert_eq!(best.classification.code, 256);
+
+    // Only AudioStreamRecord in logcat should return None.
+    assert!(scan_lines_for_best_match("logcat", &[audio_line.to_string()]).is_none());
+}
+
 
